@@ -81,13 +81,12 @@
     return null;
   }
 
-  // 드라이브 파일 이름 — 날짜_호실_(학번|호실전체)_항목_시각초_id앞6.jpg(학생 이름은 넣지 않음, 파일 이름으로 쓸 수 없는 글자는 _)
-  // 항목은 [저장] 때 확정한 것(엑셀 벌점 항목과 같게), 확정 전이면 찍을 때 고른 것
-  function fileName({ takenAt, roomNo, key, items, savedItems, id }) {
+  // 드라이브 파일 이름 — 날짜_호실_(학번|호실전체)_시각초_id앞6.jpg(학생 이름은 넣지 않음, 파일 이름으로 쓸 수 없는 글자는 _).
+  // 벌점 항목은 넣지 않는다 — 나중에 벌점을 고쳐도 기록(엑셀 벌점 칸)과 어긋나지 않게(항목은 기록에만).
+  function fileName({ takenAt, roomNo, key, id }) {
     const t = new Date(takenAt);
     const who = String(key || "").startsWith("stu:") ? String(key).slice(4) : "호실전체";
-    const what = cut((Array.isArray(savedItems) ? savedItems : items || []).map((s) => String(s).replace(/\s+/g, "")).join("+") || "항목없음", 60);
-    const raw = `${localDate(t)}_${roomNo}호_${who}_${what}_${localTime(t, true).replace(/:/g, "")}_${String(id || "").slice(0, 6)}.jpg`;
+    const raw = `${localDate(t)}_${roomNo}호_${who}_${localTime(t, true).replace(/:/g, "")}_${String(id || "").slice(0, 6)}.jpg`;
     return raw.replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_");
   }
 
@@ -344,23 +343,25 @@
     }
 
     // ---------- 드라이브(호스트가 토큰을 확보한 뒤 한 줄의 작업 안에서 부른다) ----------
-    // gFetch: 인증 머리를 붙여 주는 호스트 함수. 폴더는 백업 폴더 밖의 별도 폴더(이름으로 찾고 없으면 만든다).
+    // gFetch: 인증 머리를 붙여 주는 호스트 함수. 폴더는 백업 폴더 밖의 별도 폴더 — 이름과 이 앱 표시(appProperties.app)로 찾고 없으면 만든다
+    // (두 기숙사 앱의 프로그램 제목이 같아도 폴더·사진이 섞이지 않게).
     async function syncDrive(gFetch) {
       const json = async (r) => { if (!r.ok && r.status !== 404) throw new Error(`HTTP ${r.status}`); return r.status === 204 || r.status === 404 ? null : r.json(); };
       const q = (s) => encodeURIComponent(s);
+      const mine = `appProperties has { key='app' and value='${appId}' }`;
       const name = opts.folderName();
       const safeName = name.replace(/'/g, "\\'");
-      let found = await json(await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q(`name='${safeName}' and mimeType='application/vnd.google-apps.folder' and trashed=false`)}&fields=files(id)`));
+      let found = await json(await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q(`name='${safeName}' and mimeType='application/vnd.google-apps.folder' and ${mine} and trashed=false`)}&fields=files(id)`));
       let folderId = found && found.files && found.files[0] && found.files[0].id;
       if (!folderId) {
         const made = await json(await gFetch("https://www.googleapis.com/drive/v3/files?fields=id", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, mimeType: "application/vnd.google-apps.folder" }),
+          body: JSON.stringify({ name, mimeType: "application/vnd.google-apps.folder", appProperties: { app: appId } }),
         }));
         folderId = made.id;
       }
       const byPhotoId = async (id) => {
-        const r = await json(await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q(`appProperties has { key='photoId' and value='${id}' } and trashed=false`)}&fields=files(id)`));
+        const r = await json(await gFetch(`https://www.googleapis.com/drive/v3/files?q=${q(`appProperties has { key='photoId' and value='${id}' } and ${mine} and trashed=false`)}&fields=files(id)`));
         return (r && r.files) || [];
       };
       const result = { uploaded: 0, deleted: 0, failed: 0 };

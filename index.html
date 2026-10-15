@@ -438,7 +438,7 @@
       </div>
 
       <div class="sec-t">📷 벌점 증거 사진</div>
-      <div class="m-sub">벌점 창의 [📷 사진]으로 찍습니다(선택). 사진 아래에 촬영 시각·호실·대상·항목·사감 이름이 찍히고, 찍은 날의 학기 끝까지 보관합니다.
+      <div class="m-sub">벌점 창의 [📷 사진]으로 찍습니다(선택). 사진 아래에 촬영 시각·호실·대상·사감 이름이 찍히고(벌점 항목은 기록·엑셀에), 찍은 날의 학기 끝까지 보관합니다.
         드라이브가 연결돼 있으면 "프로그램 제목_증거사진" 폴더에 올라갑니다(백업 폴더와 따로).</div>
       <div class="field"><label>사감 이름 (사진 글자용 — 비어 있으면 사진을 찍을 수 없습니다)</label>
         <input id="ev-supervisor" maxlength="20" placeholder="예: 김사감" oninput="saveSupervisor()"></div>
@@ -998,7 +998,10 @@ function doRestore(ev){
 
 /* ===== 구글 드라이브 자동 백업 (GIS 토큰 · drive.file) ===== */
 const GDRIVE_SCOPE="https://www.googleapis.com/auth/drive.file";
-let gTokenClient=null, gAccessToken="", gTokenExp=0, gTokenCb=null;
+let gTokenClient=null, gAccessToken="", gTokenExp=0;
+// 진행 중인 토큰 요청을 기다리는 쪽들 — 요청이 겹쳐도 앞 요청이 영원히 끝나지 않게(GIS 콜백은 하나) 같은 결과를 나눠 받는다
+let gTokenWaiters=null, gTokenAt=0;
+function gTokenDone(ok){ const w=gTokenWaiters||[]; gTokenWaiters=null; w.forEach(f=>f(ok)); }
 function gd(){ DB.settings=DB.settings||{}; return (DB.settings.gdrive=DB.settings.gdrive||{clientId:"",auto:false,folderId:"",folderName:"",keepDays:30}); }
 function gdriveFolder(){ return (DB.progTitle||"기숙사퇴실체크아웃")+"_백업"; }
 function gisReady(){ return typeof google!=="undefined" && google.accounts && google.accounts.oauth2; }
@@ -1008,9 +1011,9 @@ function gInitClient(){
   if(!gTokenClient){
     gTokenClient=google.accounts.oauth2.initTokenClient({
       client_id:cfg.clientId, scope:GDRIVE_SCOPE,
-      callback:(resp)=>{ if(resp&&resp.access_token){gAccessToken=resp.access_token; gTokenExp=Date.now()+(resp.expires_in?resp.expires_in*1000:3500000); if(gTokenCb){const cb=gTokenCb;gTokenCb=null;cb(true);}}
-        else { if(gTokenCb){const cb=gTokenCb;gTokenCb=null;cb(false);} } },
-      error_callback:()=>{ if(gTokenCb){const cb=gTokenCb;gTokenCb=null;cb(false);} }
+      callback:(resp)=>{ if(resp&&resp.access_token){gAccessToken=resp.access_token; gTokenExp=Date.now()+(resp.expires_in?resp.expires_in*1000:3500000); gTokenDone(true);}
+        else { gTokenDone(false); } },
+      error_callback:()=>{ gTokenDone(false); }
     });
   }
   return true;
@@ -1019,9 +1022,10 @@ function gGetToken(interactive){
   return new Promise(res=>{
     if(gAccessToken && Date.now()<gTokenExp-60000) return res(true);
     if(!gInitClient()) return res(false);
-    gTokenCb=res;
+    if(gTokenWaiters && Date.now()-gTokenAt<120000){ gTokenWaiters.push(res); return; } // 이미 요청 중 — 그 결과를 함께 받는다
+    gTokenWaiters=[res]; gTokenAt=Date.now();
     try{ gTokenClient.requestAccessToken({prompt: interactive?"consent":""}); }
-    catch(e){ gTokenCb=null; res(false); }
+    catch(e){ gTokenDone(false); }
   });
 }
 async function gFetch(url,opts){ opts=opts||{}; opts.headers=Object.assign({Authorization:"Bearer "+gAccessToken},opts.headers||{});
@@ -1083,22 +1087,27 @@ async function gUploadBackup(){
   await gCleanOld(folderId,gd().keepDays||30); // 정리까지 끝나야 작업 줄의 다음 드라이브 작업(사진)이 시작된다
   return uploaded;
 }
-function driveConnect(){ return runDriveJob(async ()=>{
+// 토큰은 누른 즉시 받는다(구글 팝업은 사용자 동작 직후여야 열림 — 작업 줄을 기다리면 막힐 수 있다), 드라이브 읽고 쓰기만 작업 줄에서 하나씩
+async function driveConnect(){
   if(!gInitClient())return;
   toast("구글 연결 중...");
   const ok=await gGetToken(true);
   if(!ok){toast("구글 연결 취소/실패");return;}
-  try{ await gEnsureFolder(); renderDriveStatus(); toast("구글 드라이브 연결됨"); }
-  catch(e){ toast("폴더 준비 실패 — 권한을 확인하세요"); }
-}); }
-function driveBackupNow(interactive){ return runDriveJob(async ()=>{
+  return runDriveJob(async ()=>{
+    try{ await gEnsureFolder(); renderDriveStatus(); toast("구글 드라이브 연결됨"); }
+    catch(e){ toast("폴더 준비 실패 — 권한을 확인하세요"); }
+  });
+}
+async function driveBackupNow(interactive){
   const cfg=gd(); if(!cfg.clientId){toast("클라이언트 ID를 입력하세요");return;}
   const ok=await gGetToken(interactive!==false);
   if(!ok){ if(interactive!==false)toast("구글 인증 필요 — [구글 연결]을 먼저 눌러주세요"); return; }
-  try{ const f=await gUploadBackup(); renderDriveStatus(f.name); if(interactive!==false)toast("드라이브 업로드 완료: "+f.name); }
-  catch(e){ if(interactive!==false)toast("업로드 실패 — 연결/권한 확인"); }
-  await evSyncDrive(interactive!==false); // 증거 사진 올리기·지우기 — 백업 성패와 따로, 같은 작업 줄 안에서
-}); }
+  return runDriveJob(async ()=>{
+    try{ const f=await gUploadBackup(); renderDriveStatus(f.name); if(interactive!==false)toast("드라이브 업로드 완료: "+f.name); }
+    catch(e){ if(interactive!==false)toast("업로드 실패 — 연결/권한 확인"); }
+    await evSyncDrive(interactive!==false); // 증거 사진 올리기·지우기 — 백업 성패와 따로, 같은 작업 줄 안에서
+  });
+}
 function toggleDriveSettings(){
   const p=document.getElementById("gd-settings-panel");
   const lbl=document.getElementById("gd-setting-lbl");
@@ -1131,10 +1140,11 @@ async function exportXlsx(){
   const from=document.getElementById("exp-from").value, to=document.getElementById("exp-to").value;
   const inR=d=>(!from||d>=from)&&(!to||d<=to);
   const byHakAsc=(a,b)=>String(a).localeCompare(String(b),undefined,{numeric:true});
-  // 증거사진 칸(맨 끝) — 장수와 드라이브 파일 이름. 사진 목록은 IndexedDB에서(기록 JSON에는 없음). 목록을 못 읽으면 빈 칸으로 내지 않고 멈춘다
-  let photos; try{ photos=await EV.savedAll(); }catch(e){ toast("증거 사진 목록을 읽지 못해 엑셀을 만들지 않았습니다 — 앱을 다시 열어 주세요"); return; }
-  const ph={}; photos.forEach(p=>{ (ph[p.date+'|'+p.key]=ph[p.date+'|'+p.key]||[]).push(p); });
-  const evCell=(date,key)=>{ const l=(ph[date+'|'+key]||[]).sort((a,b)=>a.takenAt.localeCompare(b.takenAt));
+  // 증거사진 칸(맨 끝) — 장수와 드라이브 파일 이름. 사진 목록은 IndexedDB에서(기록 JSON에는 없음).
+  // 사진 목록을 못 읽어도 벌점 기록은 그대로 내보내고, 사진 칸은 빈 칸이 아니라 "확인 불가"로 적는다
+  let photos=null; if(EV_OK){ try{ photos=await EV.savedAll(); }catch(e){ photos=null; } }
+  const ph={}; (photos||[]).forEach(p=>{ (ph[p.date+'|'+p.key]=ph[p.date+'|'+p.key]||[]).push(p); });
+  const evCell=(date,key)=>{ if(!photos) return "확인 불가"; const l=(ph[date+'|'+key]||[]).sort((a,b)=>a.takenAt.localeCompare(b.takenAt));
     return l.length?`${l.length}장: `+l.map(p=>EvidencePhoto.fileName(p)).join(", "):""; };
   const rows=[];
   Object.keys(DB.records||{}).filter(inR).sort().forEach(date=>{
@@ -1152,13 +1162,13 @@ async function exportXlsx(){
     });
   });
   if(!rows.length){toast("내보낼 기록이 없습니다");return;}
-  const aoa=[["날짜","구분","호실","학번","이름","벌점항목",EV_OK?"증거사진":"증거사진(사진 기능을 불러오지 못해 확인 못 함)"],...rows];
+  const aoa=[["날짜","구분","호실","학번","이름","벌점항목","증거사진"],...rows];
   const ws=XLSX.utils.aoa_to_sheet(aoa);
   ws["!cols"]=[{wch:11},{wch:9},{wch:7},{wch:8},{wch:14},{wch:24},{wch:40}];
   const wb=XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb,ws,"퇴실체크아웃");
   const fn=`${(DB.progTitle||'기숙사퇴실체크아웃')}_${(from||'').replace(/-/g,'')}-${(to||'').replace(/-/g,'')}.xlsx`;
   XLSX.writeFile(wb,fn);
-  toast("엑셀 파일 저장됨");
+  toast(photos?"엑셀 파일 저장됨":"엑셀 파일 저장됨 — 증거 사진 목록을 읽지 못해 사진 칸은 \"확인 불가\"입니다");
 }
 
 /* ===== 기록 달력 ===== */
@@ -1568,6 +1578,7 @@ function evBegin(kind, target){ evSession = EV.newSession(); evModal = { kind, t
 // 저장하지 않고 닫기·초기화 — 이 창에서 찍은 사진을 버린다(있으면 확인). 버려도 되면 true.
 async function evDiscard(){
   if (!evSession) return true;
+  await evAdding; // 받는 중인 사진까지 세고 버린다
   const n = await EV.pendingInSession(evSession).catch(() => 0);
   if (n && !confirm(`저장하지 않은 사진 ${n}장을 버릴까요?`)) return false;
   await EV.discard(evSession).catch(() => {});
@@ -1578,6 +1589,7 @@ async function evDiscard(){
 async function evAfterSave(kind, target, items){
   const session = evSession, key = evKey(kind, target), date = curDate;
   evSession = null; evModal = null; evDropFileUrls();
+  await evAdding; // 받는 사이 누른 [저장]이면 그 사진이 자리를 잡은 뒤 확정한다(벌점 저장은 이미 끝남)
   try {
     if (items.length) {
       if (session && await EV.commit(session, key, items)) scheduleDriveSync();
@@ -1646,26 +1658,32 @@ function evOpenCamera(){
   EV.markCamera({ date: curDate, kind: evModal.kind, target: evModal.target }); // 카메라를 여는 동안 앱이 꺼지면 창을 되살리기 위해
   const inp = document.getElementById('ev-file'); inp.value = ''; inp.click();
 }
-document.getElementById('ev-file').addEventListener('change', async e => {
+// 받는 중인 사진(자리 잡기 전) — [저장]·닫기는 이것이 끝난 뒤 확정·버림을 한다(받는 사이 누른 [저장]이 빈 창을 확정하고 사진이 숨은 임시로 남지 않게)
+let evAdding = Promise.resolve();
+document.getElementById('ev-file').addEventListener('change', e => {
   const receivedAt = Date.now(); // 파일을 받은 순간 — 아래 기다림과 상관없이 띠·파일 이름·보관 기준 시각
   EV.clearCamera();
   const f = e.target.files && e.target.files[0]; e.target.value = '';
-  await evReady; // 앱 시작 때 지난 임시 사진 정리가 끝난 뒤에 받는다(새 사진을 지우지 않게)
   if (!f || !evModal || !evSession) return;
-  if (curDate !== workDateStr()) { toast('카메라를 연 사이 업무일이 바뀌어 이 시트에는 사진을 더할 수 없습니다'); renderEvBox(); return; } // 오전 11시가 지남
-  const { kind, target } = evModal;
+  // 창 상태는 받은 순간의 것으로 — 받는 사이 [저장]·닫기가 눌려도 이 사진은 이 창(세션)의 사진으로 처리된다
+  const session = evSession, { kind, target } = evModal, date = curDate;
   const sel = kind === 'stu' ? stuSel : roomSel;
   const items = Object.keys(sel).filter(k => sel[k]);
   const s = kind === 'stu' ? byHak[target] : null;
-  const preview = URL.createObjectURL(f);
-  try {
-    const r = await EV.addFile(f, { date: curDate, key: evKey(kind, target), sheetDate: curDate, roomNo: kind === 'stu' ? (s ? s.room : '') : target,
-      targetLabel: kind === 'stu' ? `${target} ${s ? s.name : ''}`.trim() : '호실 전체', items, supervisor: evSupervisor(), session: evSession, receivedAt });
-    evFileUrls.set(r.photo.id, preview);
-    if (r.gallery) toast('갤러리 사진으로 보입니다 — 촬영 시각과 다를 수 있습니다');
-    renderEvBox();
-    r.done.then(() => renderEvBox());
-  } catch (err) { URL.revokeObjectURL(preview); toast(err && err.message === 'LIMIT' ? `사진은 ${EV.MAX_PER_ENTRY}장까지입니다` : '사진을 받지 못했습니다'); renderEvBox(); }
+  const job = (async () => {
+    await evReady; // 앱 시작 때 지난 임시 사진 정리가 끝난 뒤에 받는다(새 사진을 지우지 않게)
+    if (date !== workDateStr()) { toast('카메라를 연 사이 업무일이 바뀌어 이 시트에는 사진을 더할 수 없습니다'); renderEvBox(); return; } // 오전 11시가 지남
+    const preview = URL.createObjectURL(f);
+    try {
+      const r = await EV.addFile(f, { date, key: evKey(kind, target), sheetDate: date, roomNo: kind === 'stu' ? (s ? s.room : '') : target,
+        targetLabel: kind === 'stu' ? `${target} ${s ? s.name : ''}`.trim() : '호실 전체', items, supervisor: evSupervisor(), session, receivedAt });
+      if (evSession === session) evFileUrls.set(r.photo.id, preview); else URL.revokeObjectURL(preview);
+      if (r.gallery) toast('갤러리 사진으로 보입니다 — 촬영 시각과 다를 수 있습니다');
+      renderEvBox();
+      r.done.then(() => renderEvBox());
+    } catch (err) { URL.revokeObjectURL(preview); toast(err && err.message === 'LIMIT' ? `사진은 ${EV.MAX_PER_ENTRY}장까지입니다` : '사진을 받지 못했습니다'); renderEvBox(); }
+  })();
+  evAdding = evAdding.then(() => job);
 });
 document.getElementById('ev-file').addEventListener('cancel', () => EV.clearCamera());
 window.addEventListener('focus', () => EV.clearCamera());
@@ -1679,29 +1697,41 @@ async function openViewer(key, id){
   const list = (await EV.forDate(curDate).catch(() => [])).filter(p => p.key === key && (p.status === 'saved' || (evSession && p.session === evSession && p.status === 'draft')));
   if (!list.length) { toast('사진이 없습니다'); return; }
   list.sort((a, b) => a.takenAt.localeCompare(b.takenAt));
-  evView = { list, i: Math.max(0, list.findIndex(p => p.id === id)), key, url: null };
+  evView = { list, i: Math.max(0, list.findIndex(p => p.id === id)), key, url: null, shownId: null };
   showOv('ov-ev'); viewerShow();
+}
+// 그 사진이 찍힌 날의 지금 기록에 있는 벌점 항목(사진에는 항목을 남기지 않으므로 기록이 기준)
+function evRecordItems(date, key){
+  const r = (DB.records || {})[date] || {};
+  const m = key.startsWith('stu:') ? ((r.individual || {})[key.slice(4)] || {}) : (((r.room || {})[key.slice(5)] || {}).demerits || {});
+  return Object.keys(m).filter(k => m[k]);
 }
 async function viewerShow(){
   const p = evView.list[evView.i]; if (!p) return closeViewer();
-  if (evView.url) URL.revokeObjectURL(evView.url);
-  const blob = await EV.getBlob(p.id).catch(() => null);
-  evView.url = blob ? URL.createObjectURL(blob) : null;
-  document.getElementById('ev-view-img').src = evView.url || '';
+  evView.shownId = null; // 새 사진을 다 읽기 전에는 지우기를 받지 않는다(앞 사진이 보이는 채로 다음 사진을 지우지 않게)
+  if (evView.url) { URL.revokeObjectURL(evView.url); evView.url = null; }
+  const img = document.getElementById('ev-view-img'); img.src = '';
   document.getElementById('ev-view-title').textContent = `증거 사진 ${evView.i + 1}/${evView.list.length}`;
+  document.getElementById('ev-view-cap').textContent = '불러오는 중…';
+  const blob = await EV.getBlob(p.id).catch(() => null);
+  if (evView.list[evView.i] !== p) return; // 그사이 ◀▶·지우기·닫기 — 늦게 온 결과는 버린다
+  evView.url = blob ? URL.createObjectURL(blob) : null;
+  img.src = evView.url || '';
+  evView.shownId = p.id;
+  const now = evRecordItems(p.date, p.key);
   document.getElementById('ev-view-cap').textContent = p.status === 'draft' ? `저장 전 사진 — [저장]을 눌러야 남습니다${p.source === 'gallery' ? ' · 갤러리 사진' : ''}`
-    : `${(p.savedItems || p.items || []).join(', ') || '벌점 없음'} · 드라이브 ${p.drive && p.drive.state === 'uploaded' ? '올라감' : '대기'}${p.source === 'gallery' ? ' · 갤러리 사진' : ''} · 확인값 ${String(p.hash || '').slice(0, 12)}`;
+    : `지금 기록의 벌점: ${now.join(', ') || '없음'} · 드라이브 ${p.drive && p.drive.state === 'uploaded' ? '올라감' : '대기'}${p.source === 'gallery' ? ' · 갤러리 사진' : ''} · 확인값 ${String(p.hash || '').slice(0, 12)}`;
 }
 function viewerStep(d){ const n = evView.list.length; if (!n) return; evView.i = (evView.i + d + n) % n; viewerShow(); }
 async function viewerDelete(){
-  const p = evView.list[evView.i]; if (!p) return;
+  const p = evView.list[evView.i]; if (!p || evView.shownId !== p.id) return; // 화면에 보이는 사진만 지운다
   if (!confirm(p.status === 'draft' ? '이 사진을 버립니다.' : '이 사진을 태블릿·드라이브에서 지웁니다.')) return;
   await EV.remove([p.id]).catch(() => {}); scheduleDriveSync();
-  evView.list.splice(evView.i, 1); evView.i = Math.min(evView.i, evView.list.length - 1);
+  const at = evView.list.indexOf(p); if (at >= 0) evView.list.splice(at, 1); evView.i = Math.max(0, Math.min(evView.i, evView.list.length - 1));
   refreshEvCounts();
   if (!evView.list.length) closeViewer(); else viewerShow();
 }
-function closeViewer(){ if (evView.url) URL.revokeObjectURL(evView.url); evView = { list: [], i: 0, key: null, url: null }; closeOv('ov-ev'); }
+function closeViewer(){ if (evView.url) URL.revokeObjectURL(evView.url); evView = { list: [], i: 0, key: null, url: null, shownId: null }; closeOv('ov-ev'); }
 
 /* 맨 위 띠 — 저장하지 못한 사진(처리 실패, 사감이 확인하면 지움)과 보관 기간이 끝난 사진(사감이 확인할 때만 지움) */
 let evBannerTok = 0;

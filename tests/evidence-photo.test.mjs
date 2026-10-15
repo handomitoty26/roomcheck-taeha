@@ -56,21 +56,15 @@ test("EXIF 촬영 시각 — 리틀·빅 엔디언, 원본 시각 없으면 디�
   assert.equal(EP.exifTakenMs(jpegWithExif("2026:10:15 08:23:11").slice(0, 30)), null, "잘린 파일");
 });
 
-test("드라이브 파일 이름 — 학번/호실전체, 항목 +, 초 단위 시각, id 앞 6자, 학생 이름 없음, 쓸 수 없는 글자는 _", () => {
+test("드라이브 파일 이름 — 학번/호실전체, 초 단위 시각, id 앞 6자, 학생 이름·벌점 항목 없음, 쓸 수 없는 글자는 _", () => {
   const takenAt = new Date(2026, 9, 15, 8, 23, 11).getTime();
-  assert.equal(EP.fileName({ takenAt, roomNo: "302", key: "stu:20301", items: ["침구 미정리", "실외화 반입"], id: "abcdef123456" }),
-    "2026-10-15_302호_20301_침구미정리+실외화반입_082311_abcdef.jpg");
+  assert.equal(EP.fileName({ takenAt, roomNo: "302", key: "stu:20301", items: ["침구 미정리", "실외화 반입"], savedItems: ["실외화 반입"], id: "abcdef123456" }),
+    "2026-10-15_302호_20301_082311_abcdef.jpg", "항목은 기록(엑셀 벌점 칸)에만 — 나중에 벌점을 고쳐도 어긋나지 않게");
   assert.equal(EP.fileName({ takenAt, roomNo: "302", key: "room:302", items: ["호실정리불량"], id: "zzzzzz9" }),
-    "2026-10-15_302호_호실전체_호실정리불량_082311_zzzzzz.jpg");
-  assert.equal(EP.fileName({ takenAt, roomNo: "3/0", key: "stu:1", items: ['a:b*c?"d'], id: "x" }), '2026-10-15_3_0호_1_a_b_c__d_082311_x.jpg');
-  const long = EP.fileName({ takenAt, roomNo: "302", key: "room:302", items: ["가".repeat(80)], id: "id" });
-  assert.ok(long.includes("가".repeat(59) + "…"));
-  assert.equal(EP.fileName({ takenAt, roomNo: "302", key: "stu:20301", items: ["침구 미정리"], savedItems: ["실외화 반입"], id: "abcdef" }),
-    "2026-10-15_302호_20301_실외화반입_082311_abcdef.jpg", "[저장] 때 확정한 항목(엑셀과 같게)");
-  assert.equal(EP.fileName({ takenAt, roomNo: "302", key: "stu:20301", items: ["침구 미정리"], savedItems: [], id: "abcdef" }),
-    "2026-10-15_302호_20301_항목없음_082311_abcdef.jpg", "벌점을 풀고 사진만 남긴 경우");
-  assert.notEqual(EP.fileName({ takenAt, roomNo: "1", key: "stu:1", items: ["a"], id: "aaaaaa1" }),
-    EP.fileName({ takenAt: takenAt + 1000, roomNo: "1", key: "stu:1", items: ["a"], id: "aaaaaa1" }), "초가 다르면 다른 이름");
+    "2026-10-15_302호_호실전체_082311_zzzzzz.jpg");
+  assert.equal(EP.fileName({ takenAt, roomNo: '3/0:*?"', key: "stu:1|2", id: "x" }), "2026-10-15_3_0____호_1_2_082311_x.jpg");
+  assert.notEqual(EP.fileName({ takenAt, roomNo: "1", key: "stu:1", id: "aaaaaa1" }),
+    EP.fileName({ takenAt: takenAt + 1000, roomNo: "1", key: "stu:1", id: "aaaaaa1" }), "초가 다르면 다른 이름");
 });
 
 test("장수 한도·되살리기·갤러리·보관 종료 판정", () => {
@@ -411,11 +405,16 @@ function fakeDrive({ failUploadOnce = false, loseResponseOnce = false } = {}) {
       return res(200, { id });
     }
     const q = u.searchParams.get("q") || "";
-    const m = /value='([^']+)'/.exec(q);
-    if (m) return res(200, { files: [...files].filter(([, f]) => f.appProperties && f.appProperties.photoId === m[1]).map(([id]) => ({ id })) });
+    const pid = /key='photoId' and value='([^']+)'/.exec(q);
+    const app = /key='app' and value='([^']+)'/.exec(q);
     const nm = /name='([^']+)'/.exec(q);
-    if (nm) return res(200, { files: [...files].filter(([, f]) => f.name === nm[1] && f.mimeType === "application/vnd.google-apps.folder").map(([id]) => ({ id })) });
-    return res(200, { files: [] });
+    if (!pid && !app && !nm) return res(200, { files: [] });
+    let list = [...files];
+    if (pid) list = list.filter(([, f]) => f.appProperties && f.appProperties.photoId === pid[1]);
+    if (app) list = list.filter(([, f]) => f.appProperties && f.appProperties.app === app[1]);
+    if (nm) list = list.filter(([, f]) => f.name === nm[1]);
+    if (/mimeType='application\/vnd\.google-apps\.folder'/.test(q)) list = list.filter(([, f]) => f.mimeType === "application/vnd.google-apps.folder");
+    return res(200, { files: list.map(([id]) => ({ id })) });
   }
   return { fetch, files, calls };
 }
@@ -437,11 +436,32 @@ test("드라이브 — 별도 폴더에 새 파일로, appProperties, 두 번째
   const images = [...drive.files.values()].filter((f) => f.mimeType === "image/jpeg");
   assert.equal(images.length, 2);
   assert.ok(images.every((f) => f.parents[0] === [...drive.files].find(([, x]) => x === folders[0])[0] && f.appProperties.app === "roomcheck-test"));
-  assert.ok(images.every((f) => /^2026-\d\d-\d\d_302호_\d+_침구미정리_\d{6}_[0-9a-f]{6}\.jpg$/.test(f.name)));
+  assert.ok(images.every((f) => /^2026-\d\d-\d\d_302호_\d+_\d{6}_[0-9a-f]{6}\.jpg$/.test(f.name)));
+  assert.equal(folders[0].appProperties.app, "roomcheck-test", "폴더에도 앱 표시");
   const r2 = await ev.syncDrive(drive.fetch);
   assert.deepEqual(r2, { uploaded: 0, deleted: 0, failed: 0 });
   assert.equal([...drive.files.values()].filter((f) => f.mimeType === "image/jpeg").length, 2);
   assert.equal((await ev.summary()).uploadWaiting, 0);
+});
+
+test("드라이브 — 두 기숙사 앱의 프로그램 제목이 같아도 앱별 폴더(appProperties.app)로 나뉘고, 사진 찾기도 이 앱 것만", async () => {
+  const drive = fakeDrive();
+  const mk = (appId) => EP.create({ appId, dbName: `ev-app-${appId}-${++dbCount}`, folderName: () => "같은제목_증거사진",
+    renderImage: async () => new Blob(["x"]), deleteSettleMs: 0 });
+  const A = mk("app-a");
+  const B = mk("app-b");
+  await savedPhotos(A, 1);
+  await savedPhotos(B, 1);
+  await A.syncDrive(drive.fetch);
+  await B.syncDrive(drive.fetch);
+  const folders = [...drive.files].filter(([, f]) => f.mimeType === "application/vnd.google-apps.folder");
+  assert.deepEqual(folders.map(([, f]) => f.appProperties.app).sort(), ["app-a", "app-b"], "같은 이름 폴더가 앱마다 따로");
+  const imgs = [...drive.files.values()].filter((f) => f.mimeType === "image/jpeg");
+  for (const img of imgs) {
+    const folder = drive.files.get(img.parents[0]);
+    assert.equal(folder.appProperties.app, img.appProperties.app, "사진은 자기 앱 폴더에");
+  }
+  assert.ok(drive.calls.filter((c) => /photoId/.test(decodeURIComponent(c.url))).every((c) => /key='app' and value='app-[ab]'/.test(decodeURIComponent(c.url))), "사진 찾기에 앱 조건");
 });
 
 test("드라이브 — 실패는 남겨 다음에, 응답을 잃은 재시도는 같은 photoId 파일을 찾아 중복을 만들지 않음", async () => {
@@ -491,7 +511,7 @@ test("드라이브 — 지우는 중은 드라이브 사본을 지운 뒤 태블
   const d3 = fakeDrive();
   await ev3.syncDrive(d3.fetch);
   await ev3.remove([e.id]);
-  const lagging = async (url, opts = {}) => (/appProperties/.test(decodeURIComponent(url)) ? { ok: true, status: 200, json: async () => ({ files: [] }) } : d3.fetch(url, opts));
+  const lagging = async (url, opts = {}) => (/photoId/.test(decodeURIComponent(url)) ? { ok: true, status: 200, json: async () => ({ files: [] }) } : d3.fetch(url, opts));
   assert.equal((await ev3.syncDrive(lagging)).deleted, 1);
   assert.equal([...d3.files.values()].filter((f) => f.mimeType === "image/jpeg").length, 0, "드라이브 사본도 지워짐");
 });
@@ -516,7 +536,7 @@ test("드라이브 — 올리기 준비 중(드라이브 확인 뒤·올리기 �
   const drive = fakeDrive();
   const racing = async (url, opts = {}) => {
     const r = await drive.fetch(url, opts);
-    if (/appProperties/.test(decodeURIComponent(url))) await ev.remove([p.id]); // 같은 photoId 확인 직후 사감이 지움
+    if (/photoId/.test(decodeURIComponent(url))) await ev.remove([p.id]); // 같은 photoId 확인 직후 사감이 지움
     return r;
   };
   const r = await ev.syncDrive(racing);
@@ -555,7 +575,7 @@ test("드라이브 — 응답을 잃은 올리기를 지울 때 검색이 늦어
   const drive = fakeDrive({ loseResponseOnce: true });
   assert.equal((await ev.syncDrive(drive.fetch)).failed, 1, "파일은 만들어졌지만 응답을 잃음(id 모름)");
   await ev.remove([r.photo.id]);
-  const lagging = async (url, opts2 = {}) => (/appProperties/.test(decodeURIComponent(url)) ? { ok: true, status: 200, json: async () => ({ files: [] }) } : drive.fetch(url, opts2));
+  const lagging = async (url, opts2 = {}) => (/photoId/.test(decodeURIComponent(url)) ? { ok: true, status: 200, json: async () => ({ files: [] }) } : drive.fetch(url, opts2));
   await ev.syncDrive(lagging); // 검색 색인이 아직 — 아무것도 못 찾음
   assert.equal((await ev.summary()).deleteWaiting, 1, "바로 없애지 않고 남김");
   await ev.syncDrive(drive.fetch); // 색인이 따라옴 — 찾아서 지움
